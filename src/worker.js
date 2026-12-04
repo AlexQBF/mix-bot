@@ -555,7 +555,7 @@ export async function syncConfig(env, fetcher = fetch, withStock = false) {
     // Через скрипт Google, подключённый к таблице: таблицу можно закрыть от посторонних.
     try {
       const j = await sheetScript(env, { action: 'config', tabs: SHEET_TABS.map((t) => t.name) }, fetcher);
-      if (withStock) stockRows = await fetchStockRows(env, fetcher);
+      if (withStock) stockRows = await readStock(env, fetcher);
       for (const t of SHEET_TABS) if (Array.isArray(j.tabs && j.tabs[t.name])) tabs[t.name] = j.tabs[t.name].map((r) => r.map((c) => String(c)));
     } catch (e) {
       if (e.transient) return { ok: false, transient: true, warnings: [], errors: [`Google временно не отдаёт таблицу (${e.message}). Делать ничего не нужно: бот работает на прежних настройках и попробует снова через 15 минут`] };
@@ -569,7 +569,7 @@ export async function syncConfig(env, fetcher = fetch, withStock = false) {
         if (!r.ok || /^\s*</.test(text)) throw new Error(r.ok ? 'нет доступа' : 'код ' + r.status);
         tabs[t.name] = parseCSV(text);
       }));
-      if (withStock) stockRows = await fetchStockRows(env, fetcher);
+      if (withStock) stockRows = await readStock(env, fetcher);
     } catch (e) {
       return { ok: false, warnings: [], errors: [`не могу прочитать таблицу (${e.message}). Проверьте доступ: «Все, у кого есть ссылка» — «Читатель»`] };
     }
@@ -589,9 +589,11 @@ export async function syncConfig(env, fetcher = fetch, withStock = false) {
       .some((k) => JSON.stringify((old.texts || {})[k]) !== JSON.stringify(cfg.texts[k]));
     if (tChanged || !prev) await applyProfile(env, cfg);
   }
-  const stock = withStock ? await syncStock(env, stockRows, cfg, false).catch((e) => (console.log('stock', e.message), { state: 'error', error: e.message })) : null;
-  if (stock) stock.rows = stockRows;
-  return { ok: true, changed: !prev || sections.length > 0, sections: prev ? sections : Object.keys(SECTION_NAMES), newBrands, warnings, cfg, stock };
+  const baseErr = stockRows && stockRows.baseError;
+  const stock = !withStock ? null : baseErr ? { state: 'error', error: baseErr }
+    : await syncStock(env, stockRows, cfg, false).catch((e) => (console.log('stock', e.message), { state: 'error', error: e.message }));
+  if (stock && !baseErr) stock.rows = stockRows;
+  return { ok: true, changed: !prev || sections.length > 0, sections: prev ? sections : Object.keys(SECTION_NAMES), newBrands, warnings, cfg, stock, base: baseOn(env) };
 }
 
 /** Описание, «О боте» и меню команд — в Telegram, на двух языках. */
@@ -614,9 +616,9 @@ export function syncReport(r) {
   if (!r.ok) return '❌ Изменения из таблицы НЕ применены — бот работает на прежних настройках.\n\n' + r.errors.map((e) => '• ' + e).join('\n') +
     (r.warnings && r.warnings.length ? '\n\n⚠️ Ещё:\n' + r.warnings.map((e) => '• ' + e).join('\n') : '');
   let s = r.changed ? '✅ Применено из таблицы. Изменилось: ' + r.sections.map((k) => SECTION_NAMES[k]).join(', ') + '.' : '✅ Таблица прочитана, изменений нет.';
-  if (r.newBrands && r.newBrands.length) s += '\n\n🆕 Новые бренды: ' + r.newBrands.join(', ') + '. Скачаю их вкусы с htreviews в течение ~15 минут на бренд и напишу.';
+  if (r.newBrands && r.newBrands.length) s += '\n\n🆕 Новые бренды: ' + r.newBrands.join(', ') + (r.base ? '. Их вкусы возьму из «Базы товаров» при следующей проверке (до 15 минут).' : '. Скачаю их вкусы с htreviews в течение ~15 минут на бренд и напишу.');
   if (r.warnings && r.warnings.length) s += '\n\n⚠️ Предупреждения:\n' + r.warnings.map((e) => '• ' + e).join('\n');
-  if (r.stock && r.stock.state === 'error') s += '\n\n📦 Наличие: не получилось разобрать вкладку — ' + r.stock.error;
+  if (r.stock && r.stock.state === 'error') s += '\n\n📦 Наличие: ' + (r.base ? 'не получилось прочитать «Базу товаров» — ' : 'не получилось разобрать вкладку — ') + r.stock.error;
   else if (r.stock && (r.stock.state === 'ok' || r.stock.changed)) s += '\n\n' + stockLine(r.stock) + (r.stock.changed ? ' Обновлено.' : '');
   else if (!r.stock) s += '\n\n📦 Наличие обновляется отдельно: само раз в 15 минут или сразу по команде /stock.';
   return s;
@@ -744,6 +746,7 @@ export default {
     if (event.cron === CRON_CONFIG) return ctx.waitUntil(cronConfig(env));
     // Понедельник 03:00–07:50 UTC, каждые 10 минут — обновляем справочник: продолжаем начатый бренд
     // или берём тот, что обновлялся давнее всех (лимит 50 внешних запросов на запуск, большой бренд — за несколько запусков).
+    if (baseOn(env)) return; // справочник приходит из «Базы товаров» — сами htreviews не обходим
     ctx.waitUntil(crawlWeekly(env).catch((e) => console.log('crawl weekly', e.message)));
   },
 };
@@ -761,7 +764,7 @@ async function cronConfig(env) {
   } else if (fails) await env.KV.delete('config:fails').catch(() => {});
   const statusChanged = await saveStatus(env, r);
   if (!r.ok && statusChanged) await notifyAdmins(env, '⚠️ Автопроверка таблицы.\n' + syncReport(r));
-  if (r.ok && (r.changed || statusChanged || (r.stock && r.stock.changed))) await notifyAdmins(env, '🔄 Автопроверка таблицы.\n' + syncReport(r));
+  if (r.ok && (r.changed || statusChanged || (r.stock && r.stock.changed && !r.base))) await notifyAdmins(env, '🔄 Автопроверка таблицы.\n' + syncReport(r));
   if (r.ok && r.stock && r.stock.pending) {
     const n = await resolveStock(env, r.cfg, r.stock.rows).catch((e) => (console.log('resolveStock', e.message), 0));
     if (n) await notifyAdmins(env, '📦 Разобрал с помощью ИИ нераспознанные позиции склада.\n' + stockReport(await env.KV.get('stock', 'json')).slice(0, 3500));
@@ -843,6 +846,7 @@ async function recrawlStep(env, code, res, err) {
 }
 
 async function crawlMissingBrand(env) {
+  if (baseOn(env)) return; // справочник приходит из «Базы товаров»
   const cfg = await loadConfig(env);
   // Сначала докачиваем начатое — по кусочку за проверку, чтобы не съесть лимит запросов.
   const cur = await crawlingBrand(env, cfg);
@@ -1074,6 +1078,20 @@ async function onText(env, msg, ctx, via = '', voiceMs = 0) {
   if (cmd === '/reload' || cmd === '/config' || cmd === '/stock' || cmd === '/find' || cmd === '/refresh') {
     if (!(await adminIds(env)).includes(String(msg.from && msg.from.id))) return send(env, chat, 'Эта команда только для админов бота.');
     if (cmd === '/refresh') {
+      if (baseOn(env)) {
+        // Справочник живёт в «Базе товаров»: забираем оттуда свежую копию целиком.
+        await send(env, chat, '⏳ Забираю справочник, наличие и соответствия из «Базы товаров»…');
+        try {
+          const rows = await fetchStockRows(env, fetch, true);
+          await syncStock(env, rows, await loadConfig(env), true);
+          const meta = (await env.KV.get('catmeta', 'json').catch(() => null)) || {};
+          const cfg2 = await loadConfig(env);
+          return send(env, chat, esc('✅ Готово. Справочник: ' + cfg2.brands.filter((b) => b.on).map((b) => `${b.name} — ${(meta[b.code] || {}).total || 0}`).join(', ') + '.\n\n' +
+            stockReport(await env.KV.get('stock', 'json').catch(() => null), meta)).slice(0, 4000));
+        } catch (e) {
+          return send(env, chat, '❌ «База товаров» не ответила: ' + esc(e.message));
+        }
+      }
       // Перекачать справочник всех включённых брендов в фоне — то же, что страница /refresh, но без браузера.
       const cfg = await loadConfig(env);
       const codes = cfg.brands.filter((b) => b.on).map((b) => b.code);
@@ -1098,7 +1116,7 @@ async function onText(env, msg, ctx, via = '', voiceMs = 0) {
         (lines.length ? '\n\nЛинейки в справочнике: ' + lines.join('; ') : '')).slice(0, 4000));
     }
     if (cmd === '/stock') {
-      await send(env, chat, '⏳ Читаю вкладку «Наличие»…');
+      await send(env, chat, baseOn(env) ? '⏳ Читаю наличие из «Базы товаров»…' : '⏳ Читаю вкладку «Наличие»…');
       const cfg = await loadConfig(env);
       if (/заново|retry|ещ[её]/i.test(text)) {
         // Забываем ответы «не нашёл» — ИИ посмотрит на эти позиции ещё раз.
@@ -1108,7 +1126,7 @@ async function onText(env, msg, ctx, via = '', voiceMs = 0) {
         await env.KV.delete('probe').catch(() => {}); // и прямые ссылки попробуем заново
       }
       try {
-        const rows = await fetchStockRows(env);
+        const rows = await fetchStockRows(env, fetch, /заново|retry|ещ[её]/i.test(text));
         // Если вкладку «Соответствия» в прошлый раз писал старый скрипт Google — по команде переписываем её сразу, не дожидаясь часа.
         const oldTab = !!((await env.KV.get('stock', 'json').catch(() => null)) || {}).tabOld;
         const st = await syncStock(env, rows, cfg, oldTab || /заново|retry|ещ[её]/i.test(text));
@@ -1282,7 +1300,7 @@ async function onText(env, msg, ctx, via = '', voiceMs = 0) {
 }
 
 /** /config — коротко, что сейчас действует. */
-const CODE_VERSION = '12.71 · 82 (анимация быстрее и по шагам · скорость: image_quality, ai_effort, text_model в таблице)';
+const CODE_VERSION = '12.72 · 83 (наличие, каталог и соответствия — из общей «Базы товаров», если заданы BASE_SCRIPT_URL и BASE_SECRET)';
 export function configSummary(cfg, env = {}, stock = null) {
   const at = cfg._at ? new Date(cfg._at).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) + ' МСК' : 'ещё не загружалась — работают значения из кода';
   const s = cfg.settings;
@@ -1307,6 +1325,7 @@ export function configSummary(cfg, env = {}, stock = null) {
     `Логотип на картинке: ${s.logo_overlay ? (env.IMAGES ? 'готовый файл' : 'рисует модель (нет привязки IMAGES в wrangler.toml)') : 'рисует модель'}\n` +
     `Стиль картинки: ${esc(s.image_style)} (${mixInstruction(cfg.instruction, s.image_style).fromTable ? 'раздел из таблицы' : 'текст из кода'})\n` +
     stockLine(stock ? { state: 'ok', ...stockStats(stock) } : null) + '\n' +
+    baseLine(env, stock) + '\n' +
     `Крепкое только по запросу: ${yn(s.strong_only_on_request)} · только из наличия: ${yn(s.only_in_stock)} · беречь корзину (маленькие пачки): ${yn(s.prefer_small_packs)} · картинки: ${yn(s.images)} · короткие строки состава: ${yn(s.short_lines)} · рейтинг у табаков: ${yn(s.show_rating)}${s.show_rating ? ` (ссылка: ${esc(s.rating_link)})` : ''}\n` +
     `Сайт магазина: ${esc(newShopBase(s))}` + (String(s.shop_url || '').trim() && newShopBase(s) !== String(s.shop_url).trim().replace(/\/+$/, '') + '/'
       ? ' (в shop_url адрес записан с ошибкой — нужен вид https://…; взят адрес по умолчанию)' : '') + '\n' +
@@ -3266,6 +3285,7 @@ async function onSetup(url, env) {
 async function onRefresh(url, env) {
   if (url.searchParams.get('key') !== env.WEBHOOK_SECRET) return new Response('forbidden', { status: 403 });
   const brands = (await loadConfig(env)).brands.filter((b) => b.on).map((b) => b.code);
+  if (baseOn(env)) return new Response('Справочник бот берёт из «Базы товаров». Обновить сразу — команда /refresh боту в Telegram.', { headers: { 'content-type': 'text/plain; charset=utf-8' } });
   const brand = url.searchParams.get('brand');
   if (brand) {
     if (!brands.includes(brand)) return Response.json({ ok: false, error: 'бренд не включён во вкладке «Бренды»' });
@@ -3682,7 +3702,7 @@ export async function syncStock(env, rows, cfg, force = false) {
   const map = (await env.KV.get('stockmap', 'json').catch(() => null)) || {};
   const catmeta = await env.KV.get('catmeta').catch(() => null);
   // Дешёвая проверка до разбора: та же выгрузка, те же ответы ИИ, тот же справочник, тот же день — ничего не делаем.
-  const hash = quickHash(JSON.stringify(rows || [])) + ':' + Object.keys(map).length + ':t5:' + ((rows && rows.siteRev) || '') + ':' +
+  const hash = quickHash(JSON.stringify(rows || [])) + ':' + Object.keys(map).length + ':t5:' + ((rows && rows.siteRev) || '') + ':' + ((rows && rows.rev) || '') + ':' +
     quickHash(String(catmeta || '')) + ':' + new Date().toISOString().slice(0, 10);
   // …кроме случая, когда в прошлый раз не удалось записать вкладку «Соответствия»: тогда пробуем ещё раз.
   // И если в таблице ещё старый скрипт Google (вкладка без рейтинга и ссылок) — раз в час проверяем, не обновили ли его.
@@ -3701,7 +3721,7 @@ export async function syncStock(env, rows, cfg, force = false) {
   const site = siteRows.rows ? siteIndex(siteRows.rows, brandNames) : null;
   const res = matchStock(positions, catalog, map, site);
   const origin = (Object.values(res.links)[0] || '').replace(/^(https:\/\/[^/]+).*$/, '$1');
-  const stock = { at: new Date().toISOString(), hash, positions: positions.length, tobaccos: res.tobaccos, items: res.items, unmatched: res.unmatched,
+  const stock = { at: new Date().toISOString(), hash, ...(rows && rows.base ? { base: rows.base } : {}), positions: positions.length, tobaccos: res.tobaccos, items: res.items, unmatched: res.unmatched,
     site: { state: siteRows.state, total: site ? site.size : 0, packs: res.packs, linked: res.linked, other: res.other, origin,
       links: Object.fromEntries(Object.entries(res.links).map(([k, u]) => [k, origin && u.startsWith(origin + '/') ? u.slice(origin.length) : u])) } };
   await env.KV.put('stock', JSON.stringify(stock));
@@ -3728,8 +3748,142 @@ export async function syncStock(env, rows, cfg, force = false) {
   return { state: 'ok', changed: !same, ...stockStats(stock), tabError, tabOld };
 }
 
+/* ───────────── «База товаров» — общая таблица с ботом аналогов ─────────────
+ * Если в Cloudflare заданы BASE_SCRIPT_URL и BASE_SECRET, бот не читает вкладку «Наличие» и не обходит htreviews сам:
+ * наличие (МойСклад), каталог вкусов и соответствия «склад → каталог» он берёт из базы.
+ * Нет этих двух секретов — всё работает по-старому. Остальное (настройки, инструкция, журнал, «Сайт») — как было.
+ */
+const baseOn = (env) => !!(env.BASE_SCRIPT_URL && env.BASE_SECRET);
+
+async function baseCall(env, payload, fetcher = fetch) {
+  let last;
+  for (let i = 0; i < 3; i++) {
+    if (i) await sleep(i === 1 ? 2000 : 6000);
+    const r = await fetcher(env.BASE_SCRIPT_URL, { method: 'POST', redirect: 'follow', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...payload, key: env.BASE_SECRET }) });
+    const text = await r.text();
+    let j;
+    try { j = JSON.parse(text); } catch (e) {
+      // «ok» без JSON — в базе развёрнута старая версия скрипта (она знает только бота аналогов).
+      last = new Error(/^\s*(ok|forbidden)\s*$/i.test(text) ? 'в базе развёрнута старая версия скрипта или в BASE_SCRIPT_URL не тот адрес'
+        : 'Google не ответил, код ' + r.status + ': ' + text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80));
+      if (/старая версия/.test(last.message)) break;
+      continue;
+    }
+    if (!j.ok) throw new Error(j.error === 'forbidden' ? 'секрет не подошёл: BASE_SECRET в Cloudflare и MIX_SECRET в базе должны совпадать' : j.error || 'ошибка скрипта базы');
+    return j;
+  }
+  throw last;
+}
+
+/** Список [папка, название] → строки в том же виде, что вкладка «Наличие»: дальше работает прежний разбор. */
+export function baseToRows(list) {
+  const rows = [['', 'Код', 'Артикул', 'Наименование', 'Ед.изм.', 'Доступно']];
+  let group = null;
+  for (const [folder, name] of list || []) {
+    if (folder !== group) { group = folder; rows.push(['', folder, '', '', '', '']); }
+    rows.push(['', '', '', name, '', '1']);
+  }
+  return rows;
+}
+
+/** Ответы базы «позиция склада → карточка каталога» накладываем на свои: что база нашла (или поправили вручную) — главнее. */
+export function baseOverlay(map, list, pairs, brandNames) {
+  const want = {};
+  for (const [folder, name] of list || []) {
+    const v = (pairs || {})[name];
+    if (v === undefined) continue;
+    const e = stockEntry({ group: folder, name }, brandNames);
+    if (!e) continue;
+    if (v) want[e.id] = v; else if (!(e.id in want)) want[e.id] = '';
+  }
+  let n = 0;
+  for (const [id, v] of Object.entries(want)) {
+    if (v ? map[id] !== v : map[id] === undefined) { map[id] = v; n++; }
+  }
+  return n;
+}
+
+async function baseRows(env, fetcher = fetch, force = false) {
+  const cfg = await loadConfig(env);
+  const brands = cfg.brands.filter((b) => b.on).map((b) => b.code);
+  const st = (await env.KV.get('base', 'json').catch(() => null)) || {};
+  let j;
+  try {
+    j = await baseCall(env, { action: 'mix', brands, stockRev: force ? '' : st.stockRev || '', mapRev: force ? '' : st.mapRev || '', catRev: force ? '' : st.catRev || '' }, fetcher);
+  } catch (e) {
+    console.log('base', e.message);
+    const fails = (Number(await env.KV.get('base:fails').catch(() => 0)) || 0) + 1;
+    await env.KV.put('base:fails', String(fails), { expirationTtl: 6 * 3600 }).catch(() => {});
+    // Три проверки подряд (45 минут) база молчит — говорим админам один раз. Бот при этом работает на последней копии.
+    if (fails === 3) await notifyAdmins(env, ('⚠️ «База товаров» не отвечает: ' + e.message + '\nБот работает на последней сохранённой копии наличия и каталога.').slice(0, 3500)).catch(() => {});
+    if (force) throw e;
+    if (!st.stock) throw e;
+    j = null;
+  }
+  if (j) {
+    if (Number(await env.KV.get('base:fails').catch(() => 0)) >= 3) await notifyAdmins(env, '✅ «База товаров» снова отвечает.').catch(() => {});
+    await env.KV.delete('base:fails').catch(() => {});
+    let dirty = false;
+    if (j.catalog) {
+      for (const code of brands) {
+        const got = j.catalog[code];
+        if (!Array.isArray(got) || !got.length) continue; // бренда в базе нет — старые данные не трогаем
+        const old = await env.KV.get('cat:' + code, 'json').catch(() => null);
+        const before = old && old.items ? old.items.filter((x) => !x.o && !x.x).length : 0;
+        if (before >= 40 && got.length < before * 0.6) {
+          await reportProblem(env, 'basecat:' + code, `⚠️ «База товаров» отдала по бренду ${code} ${got.length} вкусов, а было ${before} — похоже на сбой, старые данные не трогаю.`);
+          continue;
+        }
+        const items = got.slice();
+        // Вкусы, найденные по прямой ссылке, и свои карточки сохраняем — пока такого вкуса нет в каталоге базы.
+        const extra = await env.KV.get('catextra:' + code, 'json').catch(() => null);
+        if (extra && extra.items) { const hv = new Set(items.map((x) => x.k)); for (const x of extra.items) if (!hv.has(x.k)) items.push(x); }
+        const lines = [...new Set(got.map((x) => x.k.split('/').slice(0, 2).join('/')))];
+        await env.KV.put('cat:' + code, JSON.stringify({ updated: new Date().toISOString(), total: items.length, items, lines, skipped: [], base: 1 }));
+        await afterCatalogUpdate(env, code, items);
+      }
+      catCache = { at: 0, sig: '', items: [] };
+      st.catRev = j.catRev; dirty = true;
+    }
+    if (j.stock) { st.stock = j.stock; st.stockRev = j.stockRev; dirty = true; }
+    if (j.map) { st.map = j.map; st.mapRev = j.mapRev; dirty = true; }
+    const missing = (j.missing || []).join(', ');
+    if (missing && missing !== (st.missing || '')) await notifyAdmins(env, `⚠️ В «Базе товаров» нет брендов с кодом: ${missing}. Проверьте код во вкладке «Бренды» — он должен совпадать со столбцом slug на листе «Бренды» базы.`).catch(() => {});
+    if (missing !== (st.missing || '')) { st.missing = missing; dirty = true; }
+    if (dirty || force) {
+      const map = (await env.KV.get('stockmap', 'json').catch(() => null)) || {};
+      const brandNames = [...new Set((await allBrandItems(env, cfg)).map((x) => x.b))];
+      if (baseOverlay(map, st.stock, st.map, brandNames)) await env.KV.put('stockmap', JSON.stringify(map));
+      st.at = new Date().toISOString(); st.version = j.version || '';
+      await env.KV.put('base', JSON.stringify(st));
+    }
+  }
+  const rows = baseToRows(st.stock);
+  rows.base = { v: st.version || '', n: (st.stock || []).length };
+  rows.rev = (st.mapRev || '') + (st.catRev || ''); // соответствия или каталог в базе изменились — наличие пересчитываем
+  // Отпечаток вкладки «Сайт» по-прежнему даёт таблица бота: изменился — пересчитываем ссылки на сайт.
+  if (env.SHEET_SCRIPT_URL && env.SHEET_SECRET) {
+    rows.siteRev = await sheetScript(env, { action: 'config', tabs: [], siteRev: true }, fetcher).then((x) => String(x.siteRev || ''), () => '');
+  }
+  return rows;
+}
+
+/** Наличие для syncConfig: ошибка базы не должна мешать применить настройки из таблицы. */
+async function readStock(env, fetcher) {
+  if (!baseOn(env)) return fetchStockRows(env, fetcher);
+  return fetchStockRows(env, fetcher).catch((e) => { const rows = []; rows.baseError = e.message; return rows; });
+}
+
+function baseLine(env, stock) {
+  if (!baseOn(env)) return 'База товаров: не подключена — наличие из вкладки «Наличие», справочник бот качает с htreviews сам';
+  const b = stock && stock.base;
+  return 'База товаров: подключена' + (b ? ` · скрипт базы ${esc(b.v || '?')} · на складе ${b.n} позиций` : ' · данных пока нет (появятся в течение 15 минут или по команде /stock)');
+}
+
 /** Прочитать вкладку «Наличие» (через скрипт Google или по открытой ссылке). null — вкладки нет. */
-export async function fetchStockRows(env, fetcher = fetch) {
+export async function fetchStockRows(env, fetcher = fetch, force = false) {
+  if (baseOn(env)) return baseRows(env, fetcher, force);
   if (env.SHEET_SCRIPT_URL && env.SHEET_SECRET) {
     const j = await sheetScript(env, { action: 'config', tabs: [STOCK_TAB], siteRev: true }, fetcher);
     const rows = Array.isArray(j.tabs && j.tabs[STOCK_TAB]) ? j.tabs[STOCK_TAB].map((r) => r.map((c) => String(c))) : null;
@@ -3740,12 +3894,12 @@ export async function fetchStockRows(env, fetcher = fetch) {
     .then((r) => r.text()).then((x) => (/^\s*</.test(x) ? null : parseCSV(x))).catch(() => null);
 }
 const STOCK_MIN = 20; // меньше — считаем, что с выгрузкой что-то не так, и наличие не применяем
-const stockStats = (s) => ({ positions: s.positions, tobaccos: s.tobaccos, flavors: Object.keys(s.items || {}).length,
+const stockStats = (s) => ({ base: s.base ? 1 : 0, positions: s.positions, tobaccos: s.tobaccos, flavors: Object.keys(s.items || {}).length,
   unmatched: (s.unmatched || []).length, pending: (s.unmatched || []).filter((u) => !u.tried).length, at: s.at });
 
 export function stockLine(st) {
   if (!st || st.state === 'none') return '📦 Наличие: вкладка «Наличие» пустая или её нет — подбираю из всего справочника.';
-  return `📦 Наличие: в выгрузке ${st.positions} позиций, из них наших табаков ${st.tobaccos} → ${st.flavors} вкусов в подборе` +
+  return `📦 Наличие: ${st.base ? 'в «Базе товаров» (МойСклад)' : 'в выгрузке'} ${st.positions} позиций, из них наших табаков ${st.tobaccos} → ${st.flavors} вкусов в подборе` +
     (st.unmatched ? `, не распознано ${st.unmatched}` + (st.pending ? ' (разберу с помощью ИИ в течение 15 минут или сразу по команде /stock)' : ' — список по команде /stock') : '') + '.' +
     (st.flavors < STOCK_MIN ? `\n⚠️ Распознано меньше ${STOCK_MIN} вкусов — наличие пока НЕ применяю, подбираю из всего справочника.` : '');
 }
