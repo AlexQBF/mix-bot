@@ -605,6 +605,7 @@ async function applyProfile(env, cfg) {
       { command: 'start', description: t('cmd_start', lang) },
       { command: 'new', description: t('cmd_new', lang) },
       { command: 'language', description: t('cmd_language', lang) },
+      { command: 'feedback', description: FB.menu[lang === 'hy' ? 1 : 0] },
     ] });
     await tg(env, 'setMyDescription', { ...lc, description: t('description', lang) });
     await tg(env, 'setMyShortDescription', { ...lc, short_description: t('about', lang) });
@@ -743,7 +744,7 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    if (event.cron === CRON_CONFIG) return ctx.waitUntil(cronConfig(env));
+    if (event.cron === CRON_CONFIG) return ctx.waitUntil(cronConfig(env).then(() => feedbackCron(env)).catch((e) => console.log('cron', e && e.message)));
     // Понедельник 03:00–07:50 UTC, каждые 10 минут — обновляем справочник: продолжаем начатый бренд
     // или берём тот, что обновлялся давнее всех (лимит 50 внешних запросов на запуск, большой бренд — за несколько запусков).
     if (baseOn(env)) return; // справочник приходит из «Базы товаров» — сами htreviews не обходим
@@ -932,6 +933,7 @@ async function onWebhook(request, env, ctx) {
   const work = (async () => {
     try {
       if (update.callback_query) await onCallback(env, update.callback_query, ctx);
+      else if (update.message && (await feedbackFlow(env, update.message, ctx))) { /* отзыв или команда обратной связи — подбор не запускаем */ }
       else if (update.message && update.message.text) await onText(env, update.message, ctx);
       else if (update.message && update.message.voice) await onVoice(env, update.message, ctx);
       else if (update.message) await send(env, update.message.chat.id, (await txt(env, await getLang(env, update.message.chat.id))).notText);
@@ -949,6 +951,268 @@ async function onWebhook(request, env, ctx) {
   if (ctx && ctx.waitUntil) ctx.waitUntil(work);
   await work;
   return new Response('ok');
+}
+
+/* ═════════════════════════ Обратная связь ═════════════════════════
+ * Единый порядок для всех ботов Vektor Sigma (заметка проекта «Обратная связь в ботах»): команды, русские тексты
+ * и столбцы вкладки «Отзывы» совпадают слово в слово. Здесь добавлен только армянский перевод — бот двуязычный.
+ *   /feedback текст, «отзыв: …» (также «фидбек:», «пожелание:», «обратная связь:») — отзыв: разработчику в личку и в таблицу;
+ *   /feedback без текста — бот просит написать; отзыв — ответ на это сообщение или следующее сообщение в личке (10 минут);
+ *   /dev — записаться разработчиком; /askfeedback [текст] — разослать просьбу об отзыве; /feedbacks — последние 10.
+ * Отзыв — не запрос боту: подбор, ИИ и проверки темы на него не запускаются.
+ * Разработчик: переменная DEV_ID в Cloudflare, а если её нет — тот, кто первым написал /dev (хранится в KV, ключ dev).
+ */
+const FB = {
+  ask: ['Напишите пожелание или замечание ответом на это сообщение или просто следующим сообщением — передам разработчику.',
+    'Գրեք ձեր ցանկությունը կամ դիտողությունը՝ պատասխանելով այս հաղորդագրությանը կամ պարզապես հաջորդ հաղորդագրությամբ. կփոխանցեմ մշակողին։'],
+  askGroup: ['Напишите пожелание или замечание ответом на это сообщение — передам разработчику.',
+    'Գրեք ձեր ցանկությունը կամ դիտողությունը՝ պատասխանելով այս հաղորդագրությանը. կփոխանցեմ մշակողին։'],
+  thanks: ['Спасибо, записал и передал разработчику. Появится ещё мысль — снова /feedback и текст.',
+    'Շնորհակալություն, գրանցեցի և փոխանցեցի մշակողին։ Նոր միտք կունենաք՝ կրկին /feedback և տեքստը։'],
+  thanksOnly: ['Спасибо, записал. Появится ещё мысль — снова /feedback и текст.',
+    'Շնորհակալություն, գրանցեցի։ Նոր միտք կունենաք՝ կրկին /feedback և տեքստը։'],
+  help: ['💬 Пожелание или замечание разработчику — /feedback и текст.', '💬 Ցանկություն կամ դիտողություն մշակողին՝ /feedback և տեքստը։'],
+  menu: ['Пожелание разработчику', 'Ցանկություն մշակողին'],
+  devOnly: 'Эта команда — для разработчика бота.',
+};
+const FB_WORDS = /^(?:отзыв|фидбек|пожелание|обратная связь)\s*:\s*/i;
+const FB_WAIT_SEC = 600;        // сколько ждём отзыв после /feedback без текста
+const FB_USER_SEC = 6 * 3600;   // запись о человеке во вкладке «Пользователи» обновляется не чаще
+const FB_CAST_NOW = 25, FB_CAST_CRON = 15; // сколько сообщений рассылки за один запуск (у Cloudflare лимит — 50 запросов наружу)
+
+const fbName = (u) => [u && u.first_name, u && u.last_name].filter(Boolean).join(' ') || 'без имени';
+const fbLang = (l) => (l === 'hy' ? 1 : 0);
+
+async function devId(env) {
+  return String(env.DEV_ID || '').trim() || String((await env.KV.get('dev').catch(() => '')) || '').trim();
+}
+
+/** Название и @username этого бота — для шапки отзыва и рассылки. */
+async function botInfo(env) {
+  const saved = await env.KV.get('me', 'json').catch(() => null);
+  if (saved && saved.username) return saved;
+  const j = await tg(env, 'getMe', {});
+  const me = { name: (j.result && j.result.first_name) || 'Vektor Sigma Mix', username: (j.result && j.result.username) || '' };
+  if (me.username) await env.KV.put('me', JSON.stringify(me), { expirationTtl: 7 * 86400 }).catch(() => {});
+  return me;
+}
+const botTitle = (me) => esc(me.name) + (me.username ? ' (@' + esc(me.username) + ')' : '');
+
+/** Что за вложение в сообщении — пометка для таблицы. */
+export function fbMark(msg) {
+  if (msg.photo) return '[картинка]';
+  if (msg.voice || msg.audio) return '[голосовое]';
+  if (msg.video || msg.video_note || msg.animation) return '[видео]';
+  if (msg.sticker) return '[стикер]';
+  if (msg.document) return '[файл]';
+  return msg.text || msg.caption ? '' : '[сообщение без текста]';
+}
+
+/** Кто писал боту — во вкладку «Пользователи» (не чаще раза в шесть часов на человека). Клиент не ждёт. */
+function noteUser(env, msg, ctx) {
+  const u = msg.from;
+  if (!u || u.is_bot || !env.SHEET_SCRIPT_URL || !env.SHEET_SECRET) return;
+  const priv = msg.chat.type === 'private';
+  const key = 'usr:' + u.id + (priv ? ':p' : ':g');
+  const job = (async () => {
+    if (await env.KV.get(key)) return;
+    await sheetScript(env, { action: 'user', userId: u.id, name: fbName(u), username: u.username || '', private: priv });
+    await env.KV.put(key, '1', { expirationTtl: FB_USER_SEC });
+  })().catch((e) => console.log('user', e.message));
+  if (ctx && ctx.waitUntil) ctx.waitUntil(job); else return job;
+}
+
+/**
+ * Обратная связь. Возвращает true, если сообщение — отзыв или команда обратной связи (тогда подбор не запускаем).
+ * Порядок: сначала сообщение разработчику, потом запись в таблицу; сбой одного не отменяет другое.
+ */
+export async function feedbackFlow(env, msg, ctx) {
+  const from = msg.from;
+  if (!from || from.is_bot || !msg.chat) return false;
+  noteUser(env, msg, ctx);
+  const chat = msg.chat.id;
+  const priv = msg.chat.type === 'private';
+  const raw = String(msg.text || msg.caption || '').trim();
+  const cm = raw.match(/^\/([a-z_]+)(@(\w+))?/i);
+  const cmd = cm ? cm[1].toLowerCase() : '';
+  const waitKey = 'fbwait:' + chat + ':' + from.id;
+
+  if (cmd) {
+    // В группе команда с чужим именем («/feedback@другой_бот») — не нам.
+    if (cm[3] && !priv) { const me = await botInfo(env); if (me.username && cm[3].toLowerCase() !== me.username.toLowerCase()) return false; }
+    const rest = raw.slice(cm[0].length).trim();
+    if (cmd === 'feedback') {
+      if (rest || fbMark(msg)) { await env.KV.delete(waitKey).catch(() => {}); return fbSave(env, msg, rest, ctx); }
+      const lang = fbLang(await getLang(env, chat));
+      await env.KV.put(waitKey, '1', { expirationTtl: FB_WAIT_SEC }).catch(() => {});
+      await tg(env, 'sendMessage', { chat_id: chat, text: (priv ? FB.ask : FB.askGroup)[lang], reply_to_message_id: msg.message_id, allow_sending_without_reply: true });
+      return true;
+    }
+    if (cmd === 'dev') return fbDev(env, msg);
+    if (cmd === 'askfeedback' || cmd === 'feedbacks') {
+      const dev = await devId(env);
+      if (!dev || String(from.id) !== dev) { await send(env, chat, FB.devOnly); return true; }
+      if (cmd === 'feedbacks') return fbList(env, chat);
+      return fbCastStart(env, msg, rest);
+    }
+    // Другая команда — ожидание отзыва снимается, дальше её разбирает бот как обычно.
+    if (priv) await env.KV.delete(waitKey).catch(() => {});
+    return false;
+  }
+
+  // «отзыв: …» словами.
+  const wm = raw.match(FB_WORDS);
+  if (wm) {
+    const rest = raw.slice(wm[0].length).trim();
+    if (rest || fbMark(msg)) { await env.KV.delete(waitKey).catch(() => {}); return fbSave(env, msg, rest, ctx); }
+    const lang = fbLang(await getLang(env, chat));
+    await env.KV.put(waitKey, '1', { expirationTtl: FB_WAIT_SEC }).catch(() => {});
+    await tg(env, 'sendMessage', { chat_id: chat, text: (priv ? FB.ask : FB.askGroup)[lang], reply_to_message_id: msg.message_id, allow_sending_without_reply: true });
+    return true;
+  }
+  // Ответ на просьбу бота написать отзыв.
+  const rt = msg.reply_to_message;
+  const asked = !!(rt && rt.from && rt.from.is_bot && [...FB.ask, ...FB.askGroup].includes(String(rt.text || '').trim()));
+  if (asked) { await env.KV.delete(waitKey).catch(() => {}); return fbSave(env, msg, raw, ctx); }
+  // В личке — просто следующее сообщение после /feedback (10 минут).
+  if (priv && (await env.KV.get(waitKey).catch(() => null))) { await env.KV.delete(waitKey).catch(() => {}); return fbSave(env, msg, raw, ctx); }
+  return false;
+}
+
+/** Записать отзыв: разработчику в личку → в таблицу → «спасибо» человеку. */
+async function fbSave(env, msg, text, ctx) {
+  const from = msg.from, chat = msg.chat.id;
+  const priv = msg.chat.type === 'private';
+  const mark = fbMark(msg);
+  const body = [String(text || '').trim(), mark].filter(Boolean).join(' ').slice(0, 3500);
+  const where = priv ? 'личка' : (msg.chat.title || 'группа');
+  const dev = await devId(env);
+  let delivered = 'разработчик не назначен';
+  if (dev) {
+    delivered = 'нет';
+    try {
+      const me = await botInfo(env);
+      const j = await send(env, dev, `💬 <b>Отзыв</b> · ${botTitle(me)}\nОт: <b>${esc(fbName(from))}</b>${from.username ? ' @' + esc(from.username) : ''} · ID <code>${from.id}</code> · ${esc(where)}\n\n${esc(body)}`);
+      if (j && j.ok) delivered = 'да';
+      // Картинку, голосовое или файл пересылаем как есть.
+      if (j && j.ok && mark && mark !== '[сообщение без текста]') await tg(env, 'forwardMessage', { chat_id: dev, from_chat_id: chat, message_id: msg.message_id });
+    } catch (e) { console.log('feedback dev', e.message); }
+  }
+  const row = { action: 'feedback', ts: msg.date ? msg.date * 1000 : Date.now(), userId: from.id, name: fbName(from), username: from.username || '',
+    chat: where, text: body, version: CODE_VERSION.split(' (')[0], delivered };
+  let saved = false;
+  try {
+    if (!env.SHEET_SCRIPT_URL || !env.SHEET_SECRET) throw new Error('таблица не подключена');
+    await sheetScript(env, row);
+    saved = true;
+  } catch (e) {
+    // Таблица не ответила — отзыв не теряем: кладём в очередь, расписание допишет его позже.
+    console.log('feedback sheet', e.message);
+    const q = (await env.KV.get('fbq', 'json').catch(() => null)) || [];
+    q.push(row);
+    saved = await env.KV.put('fbq', JSON.stringify(q.slice(-100))).then(() => true, () => false);
+    if (dev && delivered === 'да') await send(env, dev, '⚠️ Этот отзыв пока не записался во вкладку «Отзывы» (' + esc(e.message) + '). Допишу сам при следующей проверке.').catch(() => {});
+  }
+  const lang = fbLang(await getLang(env, chat));
+  const answer = delivered === 'да' ? FB.thanks[lang] : saved ? FB.thanksOnly[lang] : (await txt(env, lang ? 'hy' : 'ru')).error;
+  await tg(env, 'sendMessage', { chat_id: chat, text: answer, reply_to_message_id: msg.message_id, allow_sending_without_reply: true });
+  return true;
+}
+
+/** /dev — записаться разработчиком (в личке, если он ещё не назначен). */
+async function fbDev(env, msg) {
+  const chat = msg.chat.id, id = String(msg.from.id);
+  if (msg.chat.type !== 'private') { await send(env, chat, 'Команда /dev работает только в личке с ботом.'); return true; }
+  const cur = await devId(env);
+  if (cur && cur !== id) { await send(env, chat, 'Разработчик у этого бота уже назначен.'); return true; }
+  if (!cur) await env.KV.put('dev', id);
+  await send(env, chat, (cur ? 'Вы — разработчик этого бота.' : 'Записал вас разработчиком этого бота.') + ' Отзывы буду присылать сюда.\n\n' +
+    '/askfeedback [текст] — разослать всем просьбу оставить отзыв; свой текст встанет в начало\n' +
+    '/feedbacks — последние 10 отзывов\n' +
+    '/feedback текст — отзыв (эта команда доступна всем)');
+  return true;
+}
+
+/** /feedbacks — последние 10 отзывов из таблицы. */
+async function fbList(env, chat) {
+  try {
+    const j = await sheetScript(env, { action: 'feedbacks', limit: 10 });
+    const rows = j.rows || [];
+    if (!rows.length) { await send(env, chat, 'Отзывов пока нет.'); return true; }
+    const text = '<b>Последние отзывы</b>\n\n' + rows.map((r) => `<b>${esc(r[0])}</b> · ${esc(r[1])}${r[2] ? ' ' + esc(r[2]) : ''} · ${esc(r[4])}\n${esc(String(r[5]).slice(0, 320))}` +
+      (r[8] ? `\n<i>${esc(r[8])}</i>` : '')).join('\n\n');
+    await send(env, chat, text.slice(0, 4000));
+  } catch (e) {
+    await send(env, chat, 'Не получилось прочитать вкладку «Отзывы»: ' + esc(e.message));
+  }
+  return true;
+}
+
+/** Текст рассылки: русский и армянский подряд, как приветствие. */
+function fbCastText(me, extra) {
+  const ru = `👋 Это бот <b>${botTitle(me)}</b>.\n` + (extra ? esc(extra) + '\n' : '') +
+    '\nРазработчик просит обратную связь: что неудобно, что работает не так, что добавить или переделать.\n\n' +
+    'Напишите /feedback и своё пожелание одним сообщением, например:\n<code>/feedback хочу, чтобы бот …</code>\n\n' +
+    'Команда работает всегда: пришла мысль — сразу пишите. Всё попадает разработчику.';
+  const hy = 'Մշակողը խնդրում է կարծիք հայտնել՝ ինչն է անհարմար, ինչն է սխալ աշխատում, ինչ ավելացնել կամ փոխել։\n\n' +
+    'Գրեք /feedback և ձեր ցանկությունը մեկ հաղորդագրությամբ։ Հրամանը միշտ աշխատում է, ամեն ինչ հասնում է մշակողին։';
+  return ru + '\n\n— — —\n\n' + hy;
+}
+
+/** /askfeedback [текст] — разослать всем, кто писал боту в личку, просьбу оставить отзыв. */
+async function fbCastStart(env, msg, extra) {
+  const chat = msg.chat.id, dev = String(msg.from.id);
+  if (await env.KV.get('fbcast:lock').catch(() => null)) { await send(env, chat, 'Просьбу только что рассылал — повторить можно через пару минут.'); return true; }
+  if (await env.KV.get('fbcast').catch(() => null)) { await send(env, chat, 'Прошлая рассылка ещё идёт — дождитесь отчёта.'); return true; }
+  await env.KV.put('fbcast:lock', '1', { expirationTtl: 120 });
+  let users;
+  try {
+    users = ((await sheetScript(env, { action: 'users' })).users || []).filter((u) => u.private && String(u.id) !== dev);
+  } catch (e) {
+    await send(env, chat, 'Не получилось прочитать вкладку «Пользователи»: ' + esc(e.message));
+    return true;
+  }
+  const me = await botInfo(env);
+  const job = { text: fbCastText(me, String(extra || '').slice(0, 1000)), left: users.map((u) => [u.id, u.name || u.username || String(u.id)]),
+    total: users.length, ok: 0, fail: [], dev: chat };
+  await fbCastStep(env, job, FB_CAST_NOW);
+  return true;
+}
+
+/** Часть рассылки: не больше limit сообщений за запуск. Остаток продолжает расписание (раз в 15 минут). */
+async function fbCastStep(env, job, limit) {
+  const part = job.left.splice(0, limit);
+  for (const [id, name] of part) {
+    const j = await send(env, id, job.text).catch(() => null);
+    if (j && j.ok) job.ok++; else job.fail.push(name);
+  }
+  if (job.left.length) {
+    await env.KV.put('fbcast', JSON.stringify(job), { expirationTtl: 2 * 86400 });
+    if (job.ok + job.fail.length === part.length) {
+      await send(env, job.dev, `Рассылаю просьбу оставить отзыв: отправил первым ${part.length} из ${job.total}. Остальным — частями раз в 15 минут (примерно ${Math.ceil(job.left.length / FB_CAST_CRON) * 15} минут), в конце пришлю отчёт.`);
+    }
+    return;
+  }
+  await env.KV.delete('fbcast').catch(() => {});
+  await send(env, job.dev, 'Просьбу оставить отзыв разослал.\n' + `В личку: ${job.ok} из ${job.total}. В рабочие чаты: 0 из 0.` +
+    (job.fail.length ? '\nНе дошло: ' + esc(job.fail.slice(0, 30).join(', ')) + (job.fail.length > 30 ? ' и ещё ' + (job.fail.length - 30) : '') + '.' : ''));
+}
+
+/** Раз в 15 минут: продолжить рассылку, дописать отзывы, которые не записались в таблицу, один раз обновить меню команд. */
+async function feedbackCron(env) {
+  const job = await env.KV.get('fbcast', 'json').catch(() => null);
+  if (job && Array.isArray(job.left)) await fbCastStep(env, job, FB_CAST_CRON).catch((e) => console.log('fbcast', e.message));
+  const q = await env.KV.get('fbq', 'json').catch(() => null);
+  if (Array.isArray(q) && q.length) {
+    const rest = [];
+    for (const row of q.slice(0, 5)) { try { await sheetScript(env, row); } catch (e) { rest.push(row); } }
+    const keep = rest.concat(q.slice(5));
+    if (keep.length) await env.KV.put('fbq', JSON.stringify(keep)); else await env.KV.delete('fbq');
+  }
+  if ((await env.KV.get('profile:v').catch(() => null)) !== 'fb1') {
+    await applyProfile(env, await loadConfig(env));
+    await env.KV.put('profile:v', 'fb1');
+  }
 }
 
 /* ───────────────────────── Язык ───────────────────────── */
@@ -1062,7 +1326,7 @@ async function onText(env, msg, ctx, via = '', voiceMs = 0) {
     // До первого сообщения — по языку приложения Telegram у клиента: армянский → армянский, иначе русский.
     const first = !(await env.KV.get('lang:' + chat).catch(() => null));
     if (first && /^hy/i.test(String((msg.from && msg.from.language_code) || ''))) await setLang(env, chat, 'hy');
-    return send(env, chat, ru.hello + '\n\n' + hy.hello + '\n\n' + ru.helloLangs);
+    return send(env, chat, ru.hello + '\n\n' + hy.hello + '\n\n' + FB.help[0] + '\n' + FB.help[1] + '\n\n' + ru.helloLangs);
   }
   if (cmd === '/language' || cmd === '/lang') {
     const ru = await txt(env, 'ru'), hy = await txt(env, 'hy');
@@ -1300,7 +1564,7 @@ async function onText(env, msg, ctx, via = '', voiceMs = 0) {
 }
 
 /** /config — коротко, что сейчас действует. */
-const CODE_VERSION = '12.72 · 83 (наличие, каталог и соответствия — из общей «Базы товаров», если заданы BASE_SCRIPT_URL и BASE_SECRET)';
+const CODE_VERSION = '12.73 · 84 (обратная связь: /feedback, вкладки «Отзывы» и «Пользователи», команды разработчика /dev, /askfeedback, /feedbacks)';
 export function configSummary(cfg, env = {}, stock = null) {
   const at = cfg._at ? new Date(cfg._at).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) + ' МСК' : 'ещё не загружалась — работают значения из кода';
   const s = cfg.settings;
